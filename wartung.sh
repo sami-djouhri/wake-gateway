@@ -1,24 +1,4 @@
 #!/usr/bin/env bash
-# wartung.sh: Wartungsmodus des on-demand-Weckers schalten und nachsehen.
-#
-#   ./wartung.sh status            was laeuft, was schlaeft, was steht offen
-#   ./wartung.sh schach an         Dienst wachhalten, solange daran gearbeitet wird
-#   ./wartung.sh schach aus        wieder freigeben
-#
-# Wozu. Beim Messen an einem on-demand-Dienst legt der Wecker den Container
-# mitten in der Arbeit schlafen, weil dabei niemand "surft" und der Dienst
-# deshalb als Verdraengungskandidat am besten aussieht. In der Schach-Sitzung am
-# 2026-09-05 ist das dreimal passiert, einmal mitten in einem Testlauf.
-#
-# Der Wartungsmodus dagegen existiert im Wecker seit dem 2026-08-23, war aber
-# nur ueber einen von Hand gebauten Aufruf im Container erreichbar. Der Port
-# ist dabei 8000, nicht 8080; das musste jedes Mal gesucht werden.
-#
-# Zwei Wirte, ein Skript: host spricht seinen Wecker ueber den Container an,
-# node1 ueber ssh. Welcher Wirt gemeint ist, wird NICHT hier gepflegt, sondern
-# bei jedem Aufruf aus den Registries beider Wecker gelesen. Eine Liste im
-# Skript waere schon jetzt falsch: der Auftrag nannte sechs Dienste auf node1,
-# gemessen sind es sieben (db-konsole ist dazugekommen).
 set -uo pipefail
 
 node1="${WARTUNG_node1:-user@192.0.2.10}"

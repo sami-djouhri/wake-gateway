@@ -130,18 +130,6 @@ server {
 """
 
 
-# Zustandspunkt des Weckers SELBST, unabhaengig von der Registry.
-#
-# Warum ein eigener Port und nicht der eines Dienstes: bis 2026-09-19 zeigte
-# der Container-Healthcheck auf 8091/_wake_health, also auf den Port eines
-# einzelnen verwalteten Dienstes. Als der Entscheid vom 18.09. diesen und
-# einen zweiten Dienst aus dem Weckbetrieb nahm, verschwand mit ihnen der
-# Server-Block, auf den die Pruefung zielte. Der
-# Wecker arbeitete einwandfrei weiter und galt trotzdem acht Stunden lang als
-# unhealthy (FailingStreak 466). Ein Healthcheck, der an einem Registry-Eintrag
-# haengt, misst nicht den Dienst, sondern die Registry.
-#
-# 8099 ist bewusst NICHT publiziert: die Pruefung laeuft im Container.
 GESUNDHEIT = """
 # --- Zustandspunkt des Weckers selbst (nicht aus services.json) ---
 server {

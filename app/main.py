@@ -105,6 +105,11 @@ _registry: dict = {}
 # Zeitpunkte der letzten tatsaechlichen Startvorgaenge, fuer `weck_budget`.
 _starts: list[float] = []
 
+# Laufende Starts je Dienst. Ein Start wartet auf die Begleiter und laeuft deshalb
+# im Hintergrund; solange er laeuft, gilt der Dienst als wach und wird weder ein
+# zweites Mal gestartet noch vom Reaper angefasst.
+_startet: dict[str, asyncio.Task] = {}
+
 # Dienste im WARTUNGSMODUS: kein Auto-Off, keine Verdraengung. Gedacht fuer den Fall,
 # dass jemand an einem Dienst arbeitet, ohne den Schalter muesste er im Minutentakt
 # eine Seite aufrufen, damit ihm der Dienst nicht unter den Haenden weggeraeumt wird.
@@ -258,10 +263,56 @@ async def stop_container(client: httpx.AsyncClient, container: str) -> None:
         resp.raise_for_status()
 
 
+async def container_abwarten(
+    client: httpx.AsyncClient, container: str, grenze_s: float
+) -> bool:
+    """Wartet, bis ein Container bereit ist. True, wenn er es rechtzeitig wurde."""
+    ende = time.monotonic() + grenze_s
+    while True:
+        _, bereit = await container_zustand(client, container)
+        if bereit:
+            return True
+        if time.monotonic() >= ende:
+            return False
+        await asyncio.sleep(BEREIT_ABFRAGE_S)
+
+
 async def dienst_starten(client: httpx.AsyncClient, svc: dict) -> None:
-    for name in container_kette(svc):
+    """Startet die Kette; jeder Begleiter muss bereit sein, bevor es weitergeht.
+
+    Der Hauptcontainer ist das, was nginx per Namen findet: sobald er laeuft,
+    geht der Besucher direkt zu ihm und nicht mehr ueber die Warteseite. Startete
+    er zusammen mit seiner Datenbank, antwortete er in der Luecke bis zu deren
+    Bereitschaft mit einem Fehler (trink-tee am 30.11.: 14 s HTTP 500, Kachelprobe
+    rot). Bleibt ein Begleiter bis `start_timeout_s` unbereit, startet der
+    Hauptcontainer trotzdem: lieber ein Fehlerbild als ein Dienst, der nie kommt.
+    """
+    grenze_s = float(svc.get("start_timeout_s", 90) or 90)
+    for name in svc.get("begleiter", []):
         if not await container_running(client, name):
             await start_container(client, name)
+        if not await container_abwarten(client, name, grenze_s):
+            log.warning(
+                "%s: Begleiter %s nach %d s nicht bereit, starte trotzdem",
+                svc["name"], name, int(grenze_s),
+            )
+    if not await container_running(client, svc["container"]):
+        await start_container(client, svc["container"])
+
+
+async def im_hintergrund_starten(svc: dict) -> None:
+    try:
+        async with httpx.AsyncClient(base_url=DOCKER_API, timeout=30) as client:
+            await dienst_starten(client, svc)
+    except Exception as exc:
+        log.error("Start von %s fehlgeschlagen: %s", svc["name"], exc)
+    finally:
+        _startet.pop(svc["name"], None)
+
+
+def start_laeuft(name: str) -> bool:
+    task = _startet.get(name)
+    return task is not None and not task.done()
 
 
 async def dienst_stoppen(client: httpx.AsyncClient, svc: dict) -> None:
@@ -439,7 +490,7 @@ async def wache_dienste(
         if name == ausser:
             continue
         try:
-            if await dienst_laeuft(client, svc):
+            if start_laeuft(name) or await dienst_laeuft(client, svc):
                 wach.append(name)
         except Exception as exc:  # pragma: no cover - Diagnosepfad
             log.warning("Zustand von %s nicht lesbar: %s", name, exc)
@@ -484,11 +535,6 @@ async def platz_schaffen(
 
         if not verdraengbar:
             if eng:
-                # Keine Nachricht nach aussen: der fehlende Speicher liegt oft
-                # gar nicht an den verwalteten Diensten (auf node1 haelt allein
-                # obsidian-memory mehrere GB). Dann ist hier nichts zu holen und
-                # die Zahl im Log ist der einzige Hinweis darauf, warum ein
-                # Dienst nicht mehr hochkommt.
                 log.warning(
                     "Speicher zu knapp fuer %s: %s MB frei, Bedarf %s MB + "
                     "Reserve %s MB, nichts mehr verdraengbar, Start abgelehnt",
@@ -767,7 +813,7 @@ async def wake(name: str, request: Request) -> HTMLResponse:
     jetzt = time.time()
     try:
         async with httpx.AsyncClient(base_url=DOCKER_API, timeout=30) as client:
-            if not await dienst_laeuft(client, svc):
+            if not start_laeuft(name) and not await dienst_laeuft(client, svc):
                 # Erst die Grenzen, dann der Start. Ein abgewiesener Versuch
                 # gilt NICHT als Nutzung, sonst haelt blosses Anklopfen die
                 # Uhr des Reapers am Laufen.
@@ -806,7 +852,7 @@ async def wake(name: str, request: Request) -> HTMLResponse:
                 )
                 _woken_at[name] = jetzt
                 _starts.append(jetzt)
-                await dienst_starten(client, svc)
+                _startet[name] = asyncio.create_task(im_hintergrund_starten(svc))
             else:
                 # Laeuft schon: der Aufruf ist echte Nutzung.
                 _woken_at[name] = jetzt
@@ -873,7 +919,7 @@ async def reap_durchlauf(client: httpx.AsyncClient, jetzt: float) -> list[str]:
         timeout = svc.get("idle_timeout_s", 0)
         if not timeout:
             continue
-        if in_wartung(name):
+        if in_wartung(name) or start_laeuft(name):
             continue
         # Frisch geweckte Dienste bekommen ihre Startzeit zugestanden.
         geweckt = _woken_at.get(name, 0.0)

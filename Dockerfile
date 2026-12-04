@@ -1,12 +1,7 @@
-FROM python:3.12-slim
-# Sicherheitsstand des Basis-Image nachziehen. Ein Upstream-Image friert die Paketstaende
-# vom Tag seines Baus ein, Debian-security ist regelmaessig weiter, und ein `--pull` holt
-# nur ein neueres Bild derselben Verspaetung: gemessen am 2026-09-13 trug das aktuelle
-# python:3.13-slim aus der Registry dieselben drei perl-CVEs wie das monatealte lokale.
-# `upgrade`, nicht `dist-upgrade`: letzteres darf Pakete entfernen, um Konflikte zu loesen.
-RUN apt-get update \
- && apt-get -y upgrade \
- && rm -rf /var/lib/apt/lists/*
+# Hauseigenes Basisbild (docker/basis-image, ZIELBILD 46 B3): python:3.13-slim mit der
+# Upgrade-Schicht, jede Nacht frisch auf node1 gebaut (eigene Registry 127.0.0.1:5000).
+# Die eigene Upgrade-Zeile entfaellt, sie steckt im Basisbild.
+FROM 127.0.0.1:5000/homelab/python:3.13
 
 
 WORKDIR /app
@@ -15,18 +10,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ /app/
-
-# Hier stand `COPY services.json /app/services.json`, und die Zeile war
-# zweimal falsch. Im Betrieb tat sie nichts: beide Instanzen haengen ihre
-# Registry zur Laufzeit ein (`./services.json:/app/services.json:ro`, gemessen
-# 2026-09-11 an wake-api und wake-render auf beiden Wirten), der Mount
-# ueberdeckt die kopierte Datei also immer. Draussen war sie ein sicherer
-# Abbruch: die Registry beschreibt die Dienste EINES Hauses und steht deshalb
-# in exclude.txt, weshalb das seit dem 2026-09-01 oeffentliche Repo bei jedem
-# `docker build` mit "services.json: not found" abbrach, noch bevor ein Befehl
-# lief. Hier faellt das nie auf, weil die Datei im Arbeitsbaum liegt.
-# Wer ohne Mount betreibt, setzt REGISTRY_PATH oder legt services.json aus
-# services.example.json an.
 
 # Die Quelldateien kommen per rsync mit Gruppenrechten (660) vom kanonischen
 # Host. Ohne Leserecht fuer alle koennte der unprivilegierte Dienstnutzer sein

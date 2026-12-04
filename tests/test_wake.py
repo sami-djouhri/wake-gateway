@@ -516,6 +516,74 @@ def test_reaper_legt_halbe_dienste_schlafen():
            "fuer den Start-Entscheid gilt der halbe Dienst weiter als nicht laufend")
 
 
+class StartClient(ZustandsClient):
+    """Wie ZustandsClient, merkt sich aber Starts und den Zustand der Begleiter dabei."""
+
+    def __init__(self, zustaende, beobachte):
+        super().__init__(zustaende)
+        self.beobachte = beobachte
+        self.starts = []
+
+    async def post(self, pfad, params=None):
+        name = pfad.split("/")[2]
+        bei_start = None
+        if self.beobachte in self.zustaende:
+            wert = self.zustaende[self.beobachte]
+            bei_start = (wert[0] if isinstance(wert, list) else wert).get("Health", {}).get("Status")
+        self.starts.append((name, bei_start))
+        if name not in (self.beobachte,):
+            self.zustaende[name] = {"Running": True}
+        return FakeAntwort({}, status_code=204)
+
+
+def test_start_wartet_auf_begleiter():
+    print("dienst_starten: Hauptcontainer erst nach gesunder Datenbank")
+    import importlib
+    m = importlib.reload(main)
+    m.BEREIT_ABFRAGE_S = 0.01
+    c = StartClient({
+        "app": {"Running": False},
+        "db": [
+            {"Running": True, "Health": {"Status": "starting"}},
+            {"Running": True, "Health": {"Status": "starting"}},
+            {"Running": True, "Health": {"Status": "healthy"}},
+        ],
+    }, beobachte="db")
+    svc = {"name": "x", "container": "app", "begleiter": ["db"], "start_timeout_s": 5}
+    asyncio.run(m.dienst_starten(c, svc))
+    pruefe(c.starts == [("app", "healthy")],
+           "die laufende, noch startende db wird abgewartet, app startet erst danach")
+
+    c = StartClient({
+        "app": {"Running": False},
+        "db": {"Running": True, "Health": {"Status": "starting"}},
+    }, beobachte="db")
+    svc["start_timeout_s"] = 0.05
+    asyncio.run(m.dienst_starten(c, svc))
+    pruefe([n for n, _ in c.starts] == ["app"],
+           "bleibt die db unbereit, startet app nach start_timeout_s trotzdem")
+
+
+def test_laufender_start_zaehlt_als_wach():
+    print("start_laeuft: ein Start im Hintergrund wird nicht doppelt ausgeloest")
+    import importlib
+    m = importlib.reload(main)
+
+    async def lauf():
+        halt = asyncio.Event()
+        m._startet["x"] = asyncio.create_task(halt.wait())
+        an = m.start_laeuft("x")
+        halt.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return an, m.start_laeuft("x")
+
+    an, danach = asyncio.run(lauf())
+    pruefe(an is True, "waehrend des Starts gilt der Dienst als startend")
+    pruefe(danach is False, "nach dem Start nicht mehr")
+    pruefe(m.start_laeuft("unbekannt") is False, "ohne Start kein Startzustand")
+
+
 if __name__ == "__main__":
     for fn in (
         test_speicher_reicht,
@@ -533,6 +601,8 @@ if __name__ == "__main__":
         test_dienst_bereit_kette,
         test_reaper_legt_halbe_dienste_schlafen,
         test_warten_auf_bereitschaft,
+        test_start_wartet_auf_begleiter,
+        test_laufender_start_zaehlt_als_wach,
         test_nutzung_am_statuscode,
         test_spur_auswerten,
         test_last_seen_liest_inhalt,
