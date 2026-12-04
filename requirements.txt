@@ -1,4 +1,4 @@
-fastapi==0.164.0
+fastapi==0.165.0
 # FastAPI 0.150+ (0.140 noch nicht) ruft in seiner Telemetrie _logs.get_logger mit einer Signatur,
 # die opentelemetry-api 1.46 nicht mehr kennt: jede Anfrage endet in 500 (leitstand #25).
 opentelemetry-api<1.46
