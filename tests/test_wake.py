@@ -584,6 +584,133 @@ def test_laufender_start_zaehlt_als_wach():
     pruefe(m.start_laeuft("unbekannt") is False, "ohne Start kein Startzustand")
 
 
+def _frisch(dienste, **grenzen):
+    import importlib
+    m = importlib.reload(main)
+    m._registry = registry(dienste, **grenzen)
+    m.speicher_frei_mb = lambda: None
+    m.last_seen = lambda n: 0.0
+    m.in_wartung = lambda n: False
+    return m
+
+
+def test_gleichzeitiges_wecken_startet_einmal():
+    print("start_entscheiden: zwei gleichzeitige Weckrufe starten den Dienst einmal")
+    m = _frisch([dienst("a"), dienst("b")], max_wach=1)
+    gestartet = []
+
+    async def laeuft_nicht(client, svc):
+        await asyncio.sleep(0.01)  # die Docker-API antwortet nicht sofort
+        return False
+
+    async def starten(svc, stempel=None):
+        gestartet.append(svc["name"])
+        await asyncio.sleep(0.05)
+
+    m.dienst_laeuft = laeuft_nicht
+    m.im_hintergrund_starten = starten
+
+    async def lauf():
+        svc = m._registry["services"]
+        erg = await asyncio.gather(
+            m.start_entscheiden(None, svc["a"], 10_000.0),
+            m.start_entscheiden(None, svc["a"], 10_000.0),
+            m.start_entscheiden(None, svc["b"], 10_000.0),
+        )
+        await asyncio.sleep(0.1)
+        return erg
+
+    erg = asyncio.run(lauf())
+    pruefe(gestartet == ["a"], "a startet genau einmal, b nicht (max_wach 1): %s" % gestartet)
+    pruefe(erg == ["gestartet", "laeuft", "voll"], "Entscheide: %s" % erg)
+
+
+def test_fehlstart_sperrt_nur_den_kaputten_dienst():
+    print("im_hintergrund_starten: ein Fehlstart frisst das gemeinsame Budget nicht")
+    m = _frisch([dienst("kaputt"), dienst("gut")], weck_budget=1, weck_fenster_s=120)
+
+    async def laeuft_nicht(client, svc):
+        return False
+
+    async def scheitert(client, svc):
+        raise RuntimeError("404 kein Container")
+
+    m.dienst_laeuft = laeuft_nicht
+    m.dienst_starten = scheitert
+
+    async def lauf():
+        svc = m._registry["services"]
+        erst = await m.start_entscheiden(None, svc["kaputt"], 10_000.0)
+        await asyncio.sleep(0.05)
+        nochmal = await m.start_entscheiden(None, svc["kaputt"], 10_001.0)
+        anderer = await m.start_entscheiden(None, svc["gut"], 10_002.0)
+        await asyncio.sleep(0.05)
+        return erst, nochmal, anderer
+
+    erst, nochmal, anderer = asyncio.run(lauf())
+    pruefe(erst == "gestartet", "erster Versuch wird gestartet")
+    pruefe(nochmal == "gestoert", "Neuladen im Fenster versucht den kaputten nicht erneut")
+    pruefe(anderer == "gestartet", "ein anderer Dienst startet trotz Budget 1")
+    pruefe("kaputt" not in m._startet, "der Starteintrag ist nach dem Fehlstart weg")
+
+
+def test_startender_dienst_belegt_seinen_speicher():
+    print("platz_schaffen: Bedarf eines startenden Dienstes zaehlt schon mit")
+    m = _frisch([dienst("a", 800), dienst("b", 800)], reserve_mb=700)
+    m.dienst_laeuft = fake_dienst_laeuft
+    m.speicher_frei_mb = lambda: 2000
+
+    async def lauf():
+        m._startet["a"] = asyncio.create_task(asyncio.sleep(1))
+        try:
+            return await m.platz_schaffen(FakeClient(set()), m._registry["services"]["b"], 10_000.0)
+        finally:
+            m._startet["a"].cancel()
+
+    pruefe(asyncio.run(lauf()) == "eng", "2000 - 800 (a startet) - 800 < 700, b wartet")
+
+
+def test_reaper_stoppfehler_nimmt_andere_nicht_mit():
+    print("reaper: ein gescheiterter Stopp bricht den Durchlauf nicht ab")
+    m = _frisch([])
+    c = ZustandsClient({"eins": {"Running": True}, "zwei": {"Running": True}})
+    gestoppt = []
+
+    async def stoppen(client, svc):
+        if svc["name"] == "eins":
+            raise RuntimeError("Docker-API weg")
+        gestoppt.append(svc["name"])
+
+    m.dienst_stoppen = stoppen
+    m._registry = {"services": {
+        "eins": {"name": "eins", "container": "eins", "idle_timeout_s": 60},
+        "zwei": {"name": "zwei", "container": "zwei", "idle_timeout_s": 60},
+    }}
+    erg = asyncio.run(m.reap_durchlauf(c, 10_000.0))
+    pruefe(gestoppt == ["zwei"] and erg == ["zwei"], "zwei wird trotzdem schlafen gelegt")
+
+
+def test_kaputte_wartungsdatei_meldet_sich():
+    print("wartung_laden: eine kaputte Datei wird laut gemeldet")
+    import logging
+    import tempfile
+    m = _frisch([])
+    meldungen = []
+
+    class Fang(logging.Handler):
+        def emit(self, record):
+            meldungen.append(record.levelno)
+
+    m.log.addHandler(Fang())
+    with tempfile.TemporaryDirectory() as d:
+        m.WARTUNG_PATH = Path(d) / "wartung.json"
+        m.wartung_laden()
+        pruefe(m._wartung == set() and not meldungen, "fehlende Datei: still, leer")
+        m.WARTUNG_PATH.write_text("{kaputt")
+        m.wartung_laden()
+        pruefe(m._wartung == set() and logging.ERROR in meldungen, "kaputte Datei: Fehlerzeile")
+
+
 if __name__ == "__main__":
     for fn in (
         test_speicher_reicht,
@@ -609,6 +736,11 @@ if __name__ == "__main__":
         test_weck_timeout,
         test_rueckweg_hinter_praefix,
         test_schema_des_vorgelagerten_proxys,
+        test_gleichzeitiges_wecken_startet_einmal,
+        test_fehlstart_sperrt_nur_den_kaputten_dienst,
+        test_startender_dienst_belegt_seinen_speicher,
+        test_reaper_stoppfehler_nimmt_andere_nicht_mit,
+        test_kaputte_wartungsdatei_meldet_sich,
     ):
         fn()
     print()

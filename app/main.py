@@ -110,6 +110,17 @@ _starts: list[float] = []
 # zweites Mal gestartet noch vom Reaper angefasst.
 _startet: dict[str, asyncio.Task] = {}
 
+# Ein Weck-Entscheid zur Zeit. Zwischen „laeuft nicht“ und dem Eintrag in
+# `_startet` liegen awaits auf die Docker-API: ohne Sperre starteten zwei
+# gleichzeitige Aufrufe denselben Dienst doppelt, und zwei verschiedene Dienste
+# saehen beide noch einen freien Platz unter `max_wach` und `reserve_mb`.
+_weck_sperre = asyncio.Lock()
+
+# Letzter gescheiterter Start je Dienst. Ein kaputter Dienst wird ein Fenster
+# lang nicht erneut versucht; sonst zog jedes Neuladen seiner Warteseite einen
+# Start vom globalen `weck_budget` ab, und er sperrte alle anderen mit aus.
+_fehlstart: dict[str, float] = {}
+
 # Dienste im WARTUNGSMODUS: kein Auto-Off, keine Verdraengung. Gedacht fuer den Fall,
 # dass jemand an einem Dienst arbeitet, ohne den Schalter muesste er im Minutentakt
 # eine Seite aufrufen, damit ihm der Dienst nicht unter den Haenden weggeraeumt wird.
@@ -128,7 +139,12 @@ def wartung_laden() -> None:
     try:
         with WARTUNG_PATH.open(encoding="utf-8") as fh:
             _wartung = set(json.load(fh))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        _wartung = set()
+    except (OSError, ValueError, TypeError) as exc:
+        # Laut, nicht still: wer einen Dienst in Wartung gestellt hat, verlaesst
+        # sich darauf, dass der Reaper ihn stehen laesst.
+        log.error("Wartungsmodus nicht lesbar (%s): %s, gilt fuer keinen Dienst", WARTUNG_PATH, exc)
         _wartung = set()
 
 
@@ -300,14 +316,22 @@ async def dienst_starten(client: httpx.AsyncClient, svc: dict) -> None:
         await start_container(client, svc["container"])
 
 
-async def im_hintergrund_starten(svc: dict) -> None:
+async def im_hintergrund_starten(svc: dict, stempel: float | None = None) -> None:
     try:
         async with httpx.AsyncClient(base_url=DOCKER_API, timeout=30) as client:
             await dienst_starten(client, svc)
+        _fehlstart.pop(svc["name"], None)
     except Exception as exc:
         log.error("Start von %s fehlgeschlagen: %s", svc["name"], exc)
+        _fehlstart[svc["name"]] = time.time()
+        # Der Fehlstart belastet das gemeinsame Budget nicht weiter, die
+        # Sperre je Dienst in `_fehlstart` uebernimmt.
+        if stempel is not None and stempel in _starts:
+            _starts.remove(stempel)
     finally:
-        _startet.pop(svc["name"], None)
+        # Nur den eigenen Eintrag entfernen, nie den eines spaeteren Starts.
+        if _startet.get(svc["name"]) is asyncio.current_task():
+            _startet.pop(svc["name"], None)
 
 
 def start_laeuft(name: str) -> bool:
@@ -497,6 +521,15 @@ async def wache_dienste(
     return wach
 
 
+def bedarf_startender(ausser: str) -> int:
+    """Summe von `bedarf_mb` der Dienste, deren Start gerade laeuft."""
+    return sum(
+        int(s.get("bedarf_mb", 0) or 0)
+        for n, s in _registry.get("services", {}).items()
+        if n != ausser and start_laeuft(n)
+    )
+
+
 async def platz_schaffen(
     client: httpx.AsyncClient, svc: dict, jetzt: float
 ) -> str:
@@ -529,6 +562,10 @@ async def platz_schaffen(
     while True:
         zu_viele = bool(deckel) and len(wach) >= deckel
         frei = speicher_frei_mb()
+        if frei is not None:
+            # Ein Dienst, der gerade hochfaehrt, hat seinen Speicher noch nicht
+            # belegt; MemAvailable allein liesse den naechsten Start zu frueh zu.
+            frei -= bedarf_startender(svc["name"])
         eng = not speicher_reicht(svc, frei)
         if not zu_viele and not eng:
             return "ok"
@@ -598,6 +635,13 @@ def warteseite(svc: dict, ziel: str, zustand: str = "startet") -> str:
             "ein Platz frei wird. Diese Seite lädt sich von selbst neu."
         )
         refresh = f'<meta http-equiv="refresh" content="15; url={ziel}">'
+    elif zustand == "gestoert":
+        kopf = f"{titel} startet gerade nicht"
+        text = (
+            "Der letzte Startversuch hat nicht geklappt. Diese Seite versucht "
+            "es in einer Minute von selbst noch einmal."
+        )
+        refresh = f'<meta http-equiv="refresh" content="60; url={ziel}">'
     elif zustand == "eng":
         kopf = f"{titel} muss kurz warten"
         text = (
@@ -788,6 +832,43 @@ def _rueckweg(request: Request) -> str:
     return ziel
 
 
+async def start_entscheiden(client: httpx.AsyncClient, svc: dict, jetzt: float) -> str:
+    """Startet den Dienst, wenn er darf. Rueckgabe:
+
+    'laeuft' (wach oder startet schon) · 'gestartet' · 'throttled' (Budget) ·
+    'voll' / 'eng' (aus `platz_schaffen`) · 'gestoert' (Fehlstart im Fenster).
+
+    Unter `_weck_sperre`: Pruefung und Eintrag in `_startet` sind so ein Schritt.
+    """
+    name = svc["name"]
+    async with _weck_sperre:
+        if start_laeuft(name) or await dienst_laeuft(client, svc):
+            # Laeuft schon: der Aufruf ist echte Nutzung.
+            _woken_at[name] = jetzt
+            return "laeuft"
+        # Erst die Grenzen, dann der Start. Ein abgewiesener Versuch gilt NICHT
+        # als Nutzung, sonst haelt blosses Anklopfen die Uhr des Reapers am Laufen.
+        fehl = _fehlstart.get(name)
+        if fehl is not None and jetzt - fehl < grenze("weck_fenster_s", 60):
+            return "gestoert"
+        if not budget_frei(jetzt):
+            log.info(
+                "Weck-Budget (%d/%d s) aufgebraucht, %s wartet",
+                grenze("weck_budget", 0),
+                grenze("weck_fenster_s", 60),
+                name,
+            )
+            return "throttled"
+        platz = await platz_schaffen(client, svc, jetzt)
+        if platz != "ok":
+            return platz
+        log.info("wecke %s (%s)", name, ", ".join(container_kette(svc)))
+        _woken_at[name] = jetzt
+        _starts.append(jetzt)
+        _startet[name] = asyncio.create_task(im_hintergrund_starten(svc, jetzt))
+        return "gestartet"
+
+
 @app.get("/wake/{name}")
 @app.post("/wake/{name}")
 async def wake(name: str, request: Request) -> HTMLResponse:
@@ -813,49 +894,38 @@ async def wake(name: str, request: Request) -> HTMLResponse:
     jetzt = time.time()
     try:
         async with httpx.AsyncClient(base_url=DOCKER_API, timeout=30) as client:
-            if not start_laeuft(name) and not await dienst_laeuft(client, svc):
-                # Erst die Grenzen, dann der Start. Ein abgewiesener Versuch
-                # gilt NICHT als Nutzung, sonst haelt blosses Anklopfen die
-                # Uhr des Reapers am Laufen.
-                if not budget_frei(jetzt):
-                    log.info(
-                        "Weck-Budget (%d/%d s) aufgebraucht, %s wartet",
-                        grenze("weck_budget", 0),
-                        grenze("weck_fenster_s", 60),
-                        name,
-                    )
-                    return HTMLResponse(
-                        warteseite(svc, ziel, zustand="wartet"),
-                        status_code=503,
-                        headers={
-                            "Retry-After": "15",
-                            "X-Wake-State": "throttled",
-                            "Cache-Control": "no-store",
-                        },
-                    )
-                platz = await platz_schaffen(client, svc, jetzt)
-                if platz != "ok":
-                    eng = platz == "eng"
-                    return HTMLResponse(
-                        warteseite(
-                            svc, ziel, zustand="eng" if eng else "wartet"
-                        ),
-                        status_code=503,
-                        headers={
-                            "Retry-After": "30" if eng else "15",
-                            "X-Wake-State": "lowmem" if eng else "queued",
-                            "Cache-Control": "no-store",
-                        },
-                    )
-                log.info(
-                    "wecke %s (%s)", name, ", ".join(container_kette(svc))
+            entscheid = await start_entscheiden(client, svc, jetzt)
+            if entscheid == "throttled":
+                return HTMLResponse(
+                    warteseite(svc, ziel, zustand="wartet"),
+                    status_code=503,
+                    headers={
+                        "Retry-After": "15",
+                        "X-Wake-State": "throttled",
+                        "Cache-Control": "no-store",
+                    },
                 )
-                _woken_at[name] = jetzt
-                _starts.append(jetzt)
-                _startet[name] = asyncio.create_task(im_hintergrund_starten(svc))
-            else:
-                # Laeuft schon: der Aufruf ist echte Nutzung.
-                _woken_at[name] = jetzt
+            if entscheid in ("eng", "voll"):
+                eng = entscheid == "eng"
+                return HTMLResponse(
+                    warteseite(svc, ziel, zustand="eng" if eng else "wartet"),
+                    status_code=503,
+                    headers={
+                        "Retry-After": "30" if eng else "15",
+                        "X-Wake-State": "lowmem" if eng else "queued",
+                        "Cache-Control": "no-store",
+                    },
+                )
+            if entscheid == "gestoert":
+                return HTMLResponse(
+                    warteseite(svc, ziel, zustand="gestoert"),
+                    status_code=503,
+                    headers={
+                        "Retry-After": "60",
+                        "X-Wake-State": "failed",
+                        "Cache-Control": "no-store",
+                    },
+                )
 
             blockieren = float(svc.get("blockieren_s", 0) or 0)
             if blockieren > 0:
@@ -931,7 +1001,12 @@ async def reap_durchlauf(client: httpx.AsyncClient, jetzt: float) -> list[str]:
         if not await dienst_teilweise_an(client, svc):
             continue
         log.info("lege %s schlafen (%d s ohne Zugriff)", name, int(leerlauf))
-        await dienst_stoppen(client, svc)
+        try:
+            await dienst_stoppen(client, svc)
+        except Exception as exc:
+            # Ein Stopp, der scheitert, darf die folgenden Dienste nicht mitnehmen.
+            log.error("Schlafenlegen von %s fehlgeschlagen: %s", name, exc)
+            continue
         gestoppt.append(name)
     return gestoppt
 
