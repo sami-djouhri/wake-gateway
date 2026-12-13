@@ -63,6 +63,7 @@ IP-Limit traefe echte Nutzung genauso wie Missbrauch.
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -634,14 +635,14 @@ def warteseite(svc: dict, ziel: str, zustand: str = "startet") -> str:
             "Gerade sind andere Dienste in Benutzung. Dieser startet, sobald "
             "ein Platz frei wird. Diese Seite lädt sich von selbst neu."
         )
-        refresh = f'<meta http-equiv="refresh" content="15; url={ziel}">'
+        refresh = f'<meta http-equiv="refresh" content="15; url={html.escape(ziel, quote=True)}">'
     elif zustand == "gestoert":
         kopf = f"{titel} startet gerade nicht"
         text = (
             "Der letzte Startversuch hat nicht geklappt. Diese Seite versucht "
             "es in einer Minute von selbst noch einmal."
         )
-        refresh = f'<meta http-equiv="refresh" content="60; url={ziel}">'
+        refresh = f'<meta http-equiv="refresh" content="60; url={html.escape(ziel, quote=True)}">'
     elif zustand == "eng":
         kopf = f"{titel} muss kurz warten"
         text = (
@@ -651,14 +652,14 @@ def warteseite(svc: dict, ziel: str, zustand: str = "startet") -> str:
         )
         # Seltener neu laden als beim Deckel: hier wird nicht in Sekunden ein
         # Platz frei, und jeder Versuch kostet den Wirt eine Runde Arbeit.
-        refresh = f'<meta http-equiv="refresh" content="30; url={ziel}">'
+        refresh = f'<meta http-equiv="refresh" content="30; url={html.escape(ziel, quote=True)}">'
     else:
         kopf = f"{titel} wird gestartet"
         text = (
             "Der Dienst läuft nur bei Bedarf und fährt gerade hoch. "
             "Diese Seite lädt sich von selbst neu, bitte einen Moment."
         )
-        refresh = f'<meta http-equiv="refresh" content="3; url={ziel}">'
+        refresh = f'<meta http-equiv="refresh" content="3; url={html.escape(ziel, quote=True)}">'
     return f"""<!DOCTYPE html>
 <html lang="de">
 <head>
@@ -829,6 +830,25 @@ def _rueckweg(request: Request) -> str:
     praefix = request.headers.get("X-Forwarded-Prefix", "").rstrip("/")
     if praefix and not ziel.startswith(praefix + "/") and ziel != praefix:
         ziel = praefix + ziel
+    return _eigener_pfad(ziel)
+
+
+def _eigener_pfad(ziel: str) -> str:
+    """Nur ein Pfad auf demselben Host darf in den Refresh, sonst `/`.
+
+    Die URI kommt vom Besucher. `//fremd.example` ist fuer den Browser eine
+    Adresse auf einem anderen Host, ebenso `/\\fremd.example` (Backslash gilt
+    als Schraegstrich) und Varianten mit Tab oder Zeilenumbruch, die der
+    Browser vor dem Auswerten entfernt. Solange der Dienst schlief, leitete
+    die Warteseite damit auf fremde Seiten weiter.
+    """
+    if (
+        not ziel.startswith("/")
+        or ziel.startswith("//")
+        or "\\" in ziel
+        or any(ord(z) < 0x21 or ord(z) == 0x7F for z in ziel)
+    ):
+        return "/"
     return ziel
 
 

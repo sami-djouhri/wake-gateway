@@ -443,6 +443,20 @@ def test_rueckweg_hinter_praefix():
         "Namensgleichheit am Anfang ist keine Praefix-Uebereinstimmung")
 
 
+def test_rueckweg_bleibt_auf_dem_host():
+    """Offene Weiterleitung (Aufgabe b1b48fc0): die URI kommt vom Besucher, auf
+    den node1-Ports schickte `//fremd.example` die Warteseite nach aussen."""
+    print("_rueckweg ohne fremden Host")
+    for boese in ("//fremd.example", "/\\fremd.example", "/\t/fremd.example",
+                  "/\n/fremd.example", "https://fremd.example/", "fremd.example"):
+        pruefe(main._rueckweg(FakeRequest(X_Original_URI=boese)) == "/",
+               f"{boese!r} wird zu /")
+    pruefe(main._rueckweg(FakeRequest(X_Original_URI="/a?b=//c")) == "/a?b=//c",
+           "// in der Query bleibt erlaubt, der Host steht davor")
+    seite = main.warteseite({"name": "x"}, '/a"><script>')
+    pruefe('"><script>' not in seite, "Ziel wird im Attribut escaped")
+
+
 def test_schema_des_vorgelagerten_proxys():
     """Der Wecker darf das Schema eines vorgelagerten Proxys nicht ueberschreiben.
 
@@ -735,6 +749,7 @@ if __name__ == "__main__":
         test_last_seen_liest_inhalt,
         test_weck_timeout,
         test_rueckweg_hinter_praefix,
+        test_rueckweg_bleibt_auf_dem_host,
         test_schema_des_vorgelagerten_proxys,
         test_gleichzeitiges_wecken_startet_einmal,
         test_fehlstart_sperrt_nur_den_kaputten_dienst,
