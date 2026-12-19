@@ -70,6 +70,9 @@ def pruefe(bedingung, text):
     if not bedingung:
         print("  FEHLGESCHLAGEN: %s" % text)
         pruefe.fehler += 1
+        # Unter pytest (CI) zaehlt nur eine Ausnahme, der Zaehler sieht dort keiner.
+        if "pytest" in sys.modules:
+            raise AssertionError(text)
     else:
         print("  ok: %s" % text)
 
@@ -704,6 +707,35 @@ def test_reaper_stoppfehler_nimmt_andere_nicht_mit():
     pruefe(gestoppt == ["zwei"] and erg == ["zwei"], "zwei wird trotzdem schlafen gelegt")
 
 
+def test_reaper_statusfehler_nimmt_andere_nicht_mit():
+    print("reaper: eine haengende Statusabfrage bricht den Durchlauf nicht ab")
+    m = _frisch([])
+
+    class HaengClient(ZustandsClient):
+        async def get(self, pfad):
+            if pfad.split("/")[2] == "eins":
+                raise TimeoutError("Docker-API antwortet nicht")
+            return await super().get(pfad)
+
+    c = HaengClient({"zwei": {"Running": True}})
+    gestoppt = []
+
+    async def stoppen(client, svc):
+        gestoppt.append(svc["name"])
+
+    m.dienst_stoppen = stoppen
+    m._registry = {"services": {
+        "eins": {"name": "eins", "container": "eins", "idle_timeout_s": 60},
+        "zwei": {"name": "zwei", "container": "zwei", "idle_timeout_s": 60},
+    }}
+    try:
+        erg = asyncio.run(m.reap_durchlauf(c, 10_000.0))
+    except Exception as exc:
+        pruefe(False, "Durchlauf brach ab: %r" % exc)
+        return
+    pruefe(gestoppt == ["zwei"] and erg == ["zwei"], "zwei wird trotzdem schlafen gelegt")
+
+
 def test_kaputte_wartungsdatei_meldet_sich():
     print("wartung_laden: eine kaputte Datei wird laut gemeldet")
     import logging
@@ -755,6 +787,7 @@ if __name__ == "__main__":
         test_fehlstart_sperrt_nur_den_kaputten_dienst,
         test_startender_dienst_belegt_seinen_speicher,
         test_reaper_stoppfehler_nimmt_andere_nicht_mit,
+        test_reaper_statusfehler_nimmt_andere_nicht_mit,
         test_kaputte_wartungsdatei_meldet_sich,
     ):
         fn()

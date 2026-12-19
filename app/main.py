@@ -1018,7 +1018,15 @@ async def reap_durchlauf(client: httpx.AsyncClient, jetzt: float) -> list[str]:
         leerlauf = jetzt - last_seen(name)
         if leerlauf < timeout:
             continue
-        if not await dienst_teilweise_an(client, svc):
+        try:
+            an = await dienst_teilweise_an(client, svc)
+        except Exception as exc:
+            # Eine haengende Statusabfrage (Timeout der Docker-API) gilt nur
+            # fuer diesen Dienst. Frueher riss sie den ganzen Durchlauf ab,
+            # und alle folgenden Dienste blieben wach.
+            log.error("Status von %s nicht lesbar, uebersprungen: %s", name, exc)
+            continue
+        if not an:
             continue
         log.info("lege %s schlafen (%d s ohne Zugriff)", name, int(leerlauf))
         try:
