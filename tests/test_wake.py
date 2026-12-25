@@ -757,6 +757,61 @@ def test_kaputte_wartungsdatei_meldet_sich():
         pruefe(m._wartung == set() and logging.ERROR in meldungen, "kaputte Datei: Fehlerzeile")
 
 
+def test_leise_anfrage_weckt_nicht_und_zaehlt_nicht():
+    """Eine leise Anfrage (`X-Wake-Leise: 1`) weckt nie und haelt nie wach.
+
+    Anlass, 2026-12-25: die Schach-App fragt im Hintergrund alle 15 Minuten,
+    ob jemand am Zug ist. Als normale Anfrage hielte sie den Dienst (30 Minuten
+    Leerlauf) fuer immer wach. Geprueft werden beide Haelften: die gerenderte
+    Datei (zaehlt nicht als Nutzung) und die Antwort des Weck-Endpunkts
+    (startet nichts, meldet die letzte echte Nutzung).
+    """
+    print("leise Anfrage")
+    import importlib
+    import render_nginx
+    from starlette.requests import Request
+
+    importlib.reload(render_nginx)
+    text = render_nginx.render(
+        {"grenzen": {}, "services": [
+            {"name": "probe", "container": "probe", "upstream": "probe:3000", "listen": 8099}]}
+    )
+    pruefe("map $http_x_wake_leise $nutzung_zaehlt {" in text, "Map fuer den leisen Kopf ist da")
+    pruefe("default            $echte_nutzung;" in text, "ohne Kopf gilt weiter die Ueberwachungs-Regel")
+    pruefe("nutzung if=$nutzung_zaehlt;" in text, "die Zugriffsspur fragt die neue Map")
+    pruefe("if=$echte_nutzung;" not in text, "keine Spur haengt mehr an der alten Variable")
+
+    main._registry = registry([dict(dienst("probe"), listen=8099)])
+    main.load_registry = lambda: main._registry
+    main.last_seen = lambda n: 1234.5 if n == "probe" else 0.0
+    gestartet = []
+
+    async def nie_starten(*a, **k):
+        gestartet.append(a)
+        return "gestartet"
+
+    alt_entscheiden = main.start_entscheiden
+    main.start_entscheiden = nie_starten
+    try:
+        def anfrage(kopf):
+            koepfe = [(b"x-original-uri", b"/api/partien")] + kopf
+            return Request({"type": "http", "method": "GET", "path": "/wake/probe",
+                            "headers": koepfe, "query_string": b""})
+
+        antwort = asyncio.run(main.wake("probe", anfrage([(b"x-wake-leise", b"1")])))
+        pruefe(antwort.status_code == 200, "leise: 200, kein Alarm")
+        pruefe(antwort.headers.get("X-Wake-State") == "sleeping", "leise: X-Wake-State sleeping")
+        import json as _json
+        inhalt = _json.loads(antwort.body)
+        pruefe(inhalt == {"schlaeft": True, "letzte_nutzung": 1234.5}, "leise: meldet die letzte echte Nutzung")
+        pruefe(not gestartet, "leise: kein Startversuch")
+
+        asyncio.run(main.wake("probe", anfrage([(b"x-wake-leise", b"0")])))
+        pruefe(len(gestartet) == 1, "anderer Wert im Kopf weckt wie bisher")
+    finally:
+        main.start_entscheiden = alt_entscheiden
+
+
 if __name__ == "__main__":
     for fn in (
         test_speicher_reicht,
@@ -789,6 +844,7 @@ if __name__ == "__main__":
         test_reaper_stoppfehler_nimmt_andere_nicht_mit,
         test_reaper_statusfehler_nimmt_andere_nicht_mit,
         test_kaputte_wartungsdatei_meldet_sich,
+        test_leise_anfrage_weckt_nicht_und_zaehlt_nicht,
     ):
         fn()
     print()

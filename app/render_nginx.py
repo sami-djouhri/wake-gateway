@@ -27,6 +27,16 @@ map $remote_addr $echte_nutzung {
     default            1;
 %(no_wake_map)s}
 
+# Leise Anfrage (Kopf `X-Wake-Leise: 1`, seit 2026-12-25): eine App, die im
+# Hintergrund nachsieht (Schach: „Du bist am Zug“), zaehlt nie als Nutzung.
+# Wacht der Dienst, geht sie normal durch, haelt ihn aber nicht wach; schlaeft
+# er, weckt sie nicht (siehe `wake` in main.py). Sonst hielte ein Abruf alle
+# 15 Minuten einen Dienst mit 30 Minuten Leerlauf fuer immer wach.
+map $http_x_wake_leise $nutzung_zaehlt {
+    default            $echte_nutzung;
+    "1"                0;
+}
+
 log_format nutzung '$time_iso8601 $remote_addr "$request" $status';
 
 map $http_upgrade $connection_upgrade {
@@ -74,7 +84,7 @@ server {
 
     # Aenderungszeit dieser Datei = letzter echter Zugriff. Der Reaper liest
     # sie aus; deshalb kein Puffer, die Zeit muss sofort stimmen.
-    access_log /var/log/wake/%(name)s.log nutzung if=$echte_nutzung;
+    access_log /var/log/wake/%(name)s.log nutzung if=$nutzung_zaehlt;
 
     client_max_body_size 512m;
 

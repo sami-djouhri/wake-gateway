@@ -899,6 +899,18 @@ async def wake(name: str, request: Request) -> HTMLResponse:
     if svc is None:
         return HTMLResponse(f"Unbekannter Dienst: {name}", status_code=404)
 
+    # Leise Anfrage (Kopf `X-Wake-Leise: 1`): weckt nie, sagt nur, wann der
+    # Dienst zuletzt echt benutzt wurde. Damit entscheidet der Aufrufer selbst,
+    # ob sich Wecken lohnt (Schach: nur, wenn seither jemand anderes da war).
+    # 200 wie bei der Ueberwachung, `X-Wake-State` sagt, dass es nicht der
+    # Dienst selbst war.
+    if request.headers.get("X-Wake-Leise") == "1":
+        return JSONResponse(
+            {"schlaeft": True, "letzte_nutzung": last_seen(name)},
+            status_code=200,
+            headers={"X-Wake-State": "sleeping", "Cache-Control": "no-store"},
+        )
+
     ziel = _rueckweg(request)
     quelle = request.headers.get("X-Client-IP", "")
 
